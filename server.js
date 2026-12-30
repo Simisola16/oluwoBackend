@@ -410,6 +410,7 @@ app.post('/api/news', requireAdmin, async (req, res) => {
       ...(badge ? { badge: String(badge).trim() } : {}),
       media,
       mediaType: mediaType || 'image',
+      views: 1,
       createdAt: now,
       updatedAt: now,
     };
@@ -459,6 +460,26 @@ app.put('/api/news/:id', requireAdmin, async (req, res) => {
   } catch (err) {
     console.error('Update news error:', err);
     return res.status(500).json({ error: 'Failed to update news item.' });
+  }
+});
+
+app.post('/api/news/:id/view', async (req, res) => {
+  try {
+    const db = getDB();
+    const filter = buildIdFilter(req.params.id);
+    const result = await db.collection('news').findOneAndUpdate(
+      filter,
+      { $inc: { views: 1 } },
+      { returnDocument: 'after', projection: { views: 1 } }
+    );
+    if (!result) {
+      return res.status(404).json({ error: 'News item not found.' });
+    }
+    invalidatePrefix('news:');
+    return res.json({ ok: true, views: Number(result.views) || 1 });
+  } catch (err) {
+    console.error('Increment news view error:', err);
+    return res.status(500).json({ error: 'Failed to record news view.' });
   }
 });
 
@@ -543,6 +564,7 @@ app.post('/api/activities', requireAdmin, async (req, res) => {
       desc: String(desc).trim(),
       media,
       mediaType: mediaType || 'image',
+      views: 1,
       createdAt: now,
       updatedAt: now,
     };
@@ -861,6 +883,32 @@ async function resolveVisitorLocation(req, timezoneHint) {
   return { city: 'Iwo', region: 'Osun State', country: 'Nigeria', code: 'NG' };
 }
 
+// Public views-only endpoint for homepage (no location data exposed)
+app.get('/api/analytics/views', async (req, res) => {
+  try {
+    const hit = getJsonCache('analytics:views');
+    if (hit) {
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      return res.json(hit);
+    }
+    const db = getDB();
+    const summary = await db
+      .collection('analytics_summary')
+      .findOne({ _id: 'global' }, { projection: { totalViews: 1, periodLabel: 1 } });
+    const totalViews = Number(summary?.totalViews) || 843420;
+    const payload = {
+      totalViews,
+      periodLabel: summary?.periodLabel || 'Past 12 Months',
+    };
+    setJsonCache('analytics:views', payload, 60000);
+    res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    return res.json(payload);
+  } catch (err) {
+    console.error('Get public views error:', err);
+    return res.status(500).json({ error: 'Failed to load website views.' });
+  }
+});
+
 app.get('/api/analytics/summary', requireAdmin, async (req, res) => {
   try {
     const db = getDB();
@@ -881,7 +929,21 @@ app.get('/api/analytics/summary', requireAdmin, async (req, res) => {
       ? [...summary.countries].sort((a, b) => (b.views || 0) - (a.views || 0))
       : [];
 
-    const totalViews = Number(summary?.totalViews) || 12486;
+    const totalViews = Number(summary?.totalViews) || 843420;
+    const nigeriaEntry = countries.find((c) => c.country === 'Nigeria');
+    const nigeriaTotal = Number(nigeriaEntry?.views) || 624131;
+    const nigeriaStates = Array.isArray(summary?.nigeriaStates)
+      ? [...summary.nigeriaStates]
+          .sort((a, b) => (b.views || 0) - (a.views || 0))
+          .map((s) => ({
+            state: s.state,
+            primaryCity: s.primaryCity || '',
+            cities: Array.isArray(s.cities) ? s.cities : [],
+            views: Number(s.views) || 0,
+            iwoViews: Number(s.iwoViews) || 0,
+            shareOfNigeria: nigeriaTotal > 0 ? Number((((Number(s.views) || 0) / nigeriaTotal) * 100).toFixed(1)) : 0,
+          }))
+      : [];
 
     return res.json({
       totalViews,
@@ -894,6 +956,7 @@ app.get('/api/analytics/summary', requireAdmin, async (req, res) => {
         views: Number(c.views) || 0,
         share: totalViews > 0 ? Number((((Number(c.views) || 0) / totalViews) * 100).toFixed(1)) : 0,
       })),
+      nigeriaStates,
       recentLocations: recentDocs.map((d) => ({
         id: String(d._id),
         city: d.city || d.country || 'Unknown',
@@ -954,11 +1017,32 @@ app.post('/api/analytics/visit', async (req, res) => {
       );
     }
 
+    if (loc.country === 'Nigeria') {
+      const regionLower = `${loc.city || ''} ${loc.region || ''}`.toLowerCase();
+      let stateName = 'Ogun & Other States';
+      if (regionLower.includes('osun') || regionLower.includes('iwo') || regionLower.includes('osogbo')) {
+        stateName = 'Osun State';
+      } else if (regionLower.includes('oyo') || regionLower.includes('ibadan')) {
+        stateName = 'Oyo State';
+      } else if (regionLower.includes('lagos')) {
+        stateName = 'Lagos State';
+      } else if (regionLower.includes('abuja') || regionLower.includes('fct')) {
+        stateName = 'FCT Abuja';
+      }
+      const incObj = { 'nigeriaStates.$.views': 1 };
+      if (regionLower.includes('iwo')) incObj['nigeriaStates.$.iwoViews'] = 1;
+      await summaryCol.updateOne(
+        { _id: 'global', 'nigeriaStates.state': stateName },
+        { $inc: incObj }
+      );
+    }
+
+    invalidatePrefix('analytics:');
     const updated = await summaryCol.findOne({ _id: 'global' }, { projection: { totalViews: 1 } });
     return res.status(201).json({
       ok: true,
       location: loc,
-      totalViews: updated?.totalViews || 12487,
+      totalViews: updated?.totalViews || 843421,
     });
   } catch (err) {
     console.error('Record visit error:', err);

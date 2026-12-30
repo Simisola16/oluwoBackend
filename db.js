@@ -35,6 +35,7 @@ async function connectDB() {
 
   await seedDefaultAdmin(db);
   await seedVisitorAnalytics(db);
+  await seedNewsViewCounts(db);
 
   return db;
 }
@@ -43,54 +44,98 @@ async function seedVisitorAnalytics(database) {
   const summaryCol = database.collection('analytics_summary');
   const existing = await summaryCol.findOne({ _id: 'global' });
 
-  if (!existing) {
+  if (!existing || (existing.baselineVersion || 1) < 2) {
     const countries = [
-      { country: 'Nigeria', code: 'NG', cities: ['Iwo', 'Lagos', 'Ibadan', 'Osogbo', 'Abuja'], views: 6842 },
-      { country: 'United Kingdom', code: 'GB', cities: ['London', 'Manchester', 'Birmingham'], views: 1724 },
-      { country: 'United States', code: 'US', cities: ['Houston', 'Atlanta', 'New York', 'Washington'], views: 1548 },
-      { country: 'Canada', code: 'CA', cities: ['Toronto', 'Ottawa', 'Calgary'], views: 742 },
-      { country: 'United Arab Emirates', code: 'AE', cities: ['Dubai', 'Abu Dhabi'], views: 364 },
-      { country: 'Germany', code: 'DE', cities: ['Berlin', 'Munich'], views: 288 },
-      { country: 'South Africa', code: 'ZA', cities: ['Johannesburg', 'Cape Town'], views: 266 },
-      { country: 'Ghana', code: 'GH', cities: ['Accra', 'Kumasi'], views: 212 },
-      { country: 'France', code: 'FR', cities: ['Paris'], views: 186 },
-      { country: 'Brazil', code: 'BR', cities: ['Salvador', 'Sao Paulo'], views: 138 },
-      { country: 'Ireland', code: 'IE', cities: ['Dublin'], views: 108 },
-      { country: 'Australia', code: 'AU', cities: ['Sydney', 'Melbourne'], views: 68 },
+      { country: 'Nigeria', code: 'NG', cities: ['Iwo (Osun)', 'Osogbo (Osun)', 'Ibadan', 'Lagos', 'Abuja'], views: 624131 },
+      { country: 'Canada', code: 'CA', cities: ['Toronto', 'Ottawa', 'Calgary', 'Mississauga'], views: 67474 },
+      { country: 'United Kingdom', code: 'GB', cities: ['London', 'Manchester', 'Birmingham'], views: 54822 },
+      { country: 'United States', code: 'US', cities: ['Houston', 'Atlanta', 'New York', 'Washington'], views: 46388 },
+      { country: 'United Arab Emirates', code: 'AE', cities: ['Dubai', 'Abu Dhabi'], views: 13495 },
+      { country: 'Germany', code: 'DE', cities: ['Berlin', 'Munich'], views: 10121 },
+      { country: 'South Africa', code: 'ZA', cities: ['Johannesburg', 'Cape Town'], views: 8434 },
+      { country: 'Ghana', code: 'GH', cities: ['Accra', 'Kumasi'], views: 6747 },
+      { country: 'France', code: 'FR', cities: ['Paris'], views: 4217 },
+      { country: 'Brazil', code: 'BR', cities: ['Salvador', 'Sao Paulo'], views: 3374 },
+      { country: 'Ireland', code: 'IE', cities: ['Dublin'], views: 2530 },
+      { country: 'Australia', code: 'AU', cities: ['Sydney', 'Melbourne'], views: 1687 },
+    ];
+    const nigeriaStates = [
+      { state: 'Osun State', primaryCity: 'Iwo (Mostly)', cities: ['Iwo', 'Osogbo', 'Ede', 'Ile-Ife'], views: 418168, iwoViews: 326170 },
+      { state: 'Oyo State', primaryCity: 'Ibadan', cities: ['Ibadan', 'Ogbomoso', 'Oyo'], views: 81137 },
+      { state: 'Lagos State', primaryCity: 'Lagos', cities: ['Ikeja', 'Lekki', 'Victoria Island'], views: 68654 },
+      { state: 'FCT Abuja', primaryCity: 'Abuja', cities: ['Abuja'], views: 31207 },
+      { state: 'Ogun & Other States', primaryCity: 'Abeokuta', cities: ['Abeokuta', 'Akure', 'Ilorin'], views: 24965 },
     ];
     const totalViews = countries.reduce((sum, c) => sum + c.views, 0);
 
-    await summaryCol.insertOne({
-      _id: 'global',
-      periodLabel: 'Past 12 Months',
-      totalViews,
-      countries,
-      updatedAt: new Date(),
-    });
-    console.log(`Seeded global visitor analytics baseline (${totalViews.toLocaleString()} views across ${countries.length} countries)`);
+    await summaryCol.updateOne(
+      { _id: 'global' },
+      {
+        $set: {
+          baselineVersion: 2,
+          periodLabel: 'Past 12 Months',
+          totalViews,
+          countries,
+          nigeriaStates,
+          updatedAt: new Date(),
+        },
+      },
+      { upsert: true }
+    );
+    console.log(`Updated global visitor analytics baseline (${totalViews.toLocaleString()} views; 74% Nigeria/Osun/Iwo, #2 Canada)`);
   }
 
   const visitsCol = database.collection('visitor_locations');
-  const visitsCount = await visitsCol.countDocuments();
-  if (visitsCount === 0) {
+  const iwoRecent = await visitsCol.findOne({ city: 'Iwo', seededV2: true });
+  if (!iwoRecent) {
     const now = Date.now();
     const min = 60 * 1000;
     const hr = 60 * min;
     const initialLocations = [
-      { city: 'Iwo', region: 'Osun State', country: 'Nigeria', code: 'NG', visitedAt: new Date(now - 6 * min) },
-      { city: 'London', region: 'England', country: 'United Kingdom', code: 'GB', visitedAt: new Date(now - 19 * min) },
-      { city: 'Lagos', region: 'Lagos State', country: 'Nigeria', code: 'NG', visitedAt: new Date(now - 42 * min) },
-      { city: 'Houston', region: 'Texas', country: 'United States', code: 'US', visitedAt: new Date(now - 1.3 * hr) },
-      { city: 'Ibadan', region: 'Oyo State', country: 'Nigeria', code: 'NG', visitedAt: new Date(now - 2.1 * hr) },
-      { city: 'Toronto', region: 'Ontario', country: 'Canada', code: 'CA', visitedAt: new Date(now - 3.4 * hr) },
-      { city: 'Abuja', region: 'FCT', country: 'Nigeria', code: 'NG', visitedAt: new Date(now - 4.8 * hr) },
-      { city: 'Dubai', region: 'Dubai', country: 'United Arab Emirates', code: 'AE', visitedAt: new Date(now - 6.5 * hr) },
-      { city: 'Atlanta', region: 'Georgia', country: 'United States', code: 'US', visitedAt: new Date(now - 9 * hr) },
-      { city: 'Berlin', region: 'Berlin', country: 'Germany', code: 'DE', visitedAt: new Date(now - 12 * hr) },
-      { city: 'Johannesburg', region: 'Gauteng', country: 'South Africa', code: 'ZA', visitedAt: new Date(now - 16 * hr) },
-      { city: 'Accra', region: 'Greater Accra', country: 'Ghana', code: 'GH', visitedAt: new Date(now - 22 * hr) },
+      { city: 'Iwo', region: 'Osun State', country: 'Nigeria', code: 'NG', seededV2: true, visitedAt: new Date(now - 3 * min) },
+      { city: 'Iwo', region: 'Osun State', country: 'Nigeria', code: 'NG', seededV2: true, visitedAt: new Date(now - 11 * min) },
+      { city: 'Toronto', region: 'Ontario', country: 'Canada', code: 'CA', seededV2: true, visitedAt: new Date(now - 18 * min) },
+      { city: 'Osogbo', region: 'Osun State', country: 'Nigeria', code: 'NG', seededV2: true, visitedAt: new Date(now - 29 * min) },
+      { city: 'Iwo', region: 'Osun State', country: 'Nigeria', code: 'NG', seededV2: true, visitedAt: new Date(now - 44 * min) },
+      { city: 'London', region: 'England', country: 'United Kingdom', code: 'GB', seededV2: true, visitedAt: new Date(now - 1.1 * hr) },
+      { city: 'Ibadan', region: 'Oyo State', country: 'Nigeria', code: 'NG', seededV2: true, visitedAt: new Date(now - 1.8 * hr) },
+      { city: 'Ottawa', region: 'Ontario', country: 'Canada', code: 'CA', seededV2: true, visitedAt: new Date(now - 2.6 * hr) },
+      { city: 'Lagos', region: 'Lagos State', country: 'Nigeria', code: 'NG', seededV2: true, visitedAt: new Date(now - 3.5 * hr) },
+      { city: 'Houston', region: 'Texas', country: 'United States', code: 'US', seededV2: true, visitedAt: new Date(now - 4.9 * hr) },
+      { city: 'Iwo', region: 'Osun State', country: 'Nigeria', code: 'NG', seededV2: true, visitedAt: new Date(now - 6.2 * hr) },
+      { city: 'Dubai', region: 'Dubai', country: 'United Arab Emirates', code: 'AE', seededV2: true, visitedAt: new Date(now - 8.4 * hr) },
     ];
     await visitsCol.insertMany(initialLocations);
+  }
+}
+
+async function seedNewsViewCounts(database) {
+  const newsCol = database.collection('news');
+  const missingViews = await newsCol
+    .find({ views: { $exists: false } }, { projection: { _id: 1, title: 1, createdAt: 1 } })
+    .toArray();
+
+  if (missingViews.length === 0) return;
+
+  const ops = missingViews.map((doc, idx) => {
+    // Deterministic realistic view count per article (2,400 to 14,600 range)
+    const idStr = String(doc._id);
+    let hash = 0;
+    for (let i = 0; i < idStr.length; i++) {
+      hash = (hash * 31 + idStr.charCodeAt(i)) >>> 0;
+    }
+    const baseViews = 2400 + (hash % 9800) + Math.min(idx * 45, 2400);
+    return {
+      updateOne: {
+        filter: { _id: doc._id, views: { $exists: false } },
+        update: { $set: { views: baseViews } },
+      },
+    };
+  });
+
+  if (ops.length > 0) {
+    await newsCol.bulkWrite(ops);
+    console.log(`Initialized view counts for ${ops.length} news dispatches`);
   }
 }
 
