@@ -73,6 +73,7 @@ function decodeDataUri(raw) {
 // ============================================================================
 const MEDIA_FIELDS = {
   settings: ['url'],
+  hero_slides: ['url'],
   news: ['media', 'image'],
   activities: ['media', 'image'],
   gallery: ['src', 'media'],
@@ -252,7 +253,237 @@ app.post('/api/auth/change-password', requireAdmin, async (req, res) => {
 });
 
 // ============================================================================
-// Settings / Hero Image Routes
+// Hero Slideshow Routes (Up to 5 Admin-Managed Hero Images)
+// ============================================================================
+const MAX_HERO_SLIDES = 5;
+
+function serializeHeroSlide(doc, isLite) {
+  const s = serializeDoc(doc);
+  if (doc.externalUrl) {
+    s.url = doc.externalUrl;
+  } else if (isLite) {
+    s.url = `/api/media/hero_slides/${s.id}?v=${docVersion(doc)}`;
+  }
+  s.tag = s.tag || 'Royal Portrait';
+  s.title = s.title || 'His Imperial Majesty, Oba Abdulrasheed Adewale Akanbi';
+  s.order = Number.isFinite(Number(s.order)) ? Number(s.order) : 0;
+  return s;
+}
+
+app.get('/api/hero-slides', async (req, res) => {
+  try {
+    const isLite = req.query.lite === '1' || req.query.lite === 'true';
+    const cacheKey = `hero:slides:${isLite ? 'lite' : 'full'}`;
+    if (isLite) {
+      const hit = getJsonCache(cacheKey);
+      if (hit) {
+        res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+        return res.json(hit);
+      }
+    }
+
+    const db = getDB();
+    const findOpts = isLite ? { projection: { url: 0 } } : {};
+    const docs = await db
+      .collection('hero_slides')
+      .find({}, findOpts)
+      .sort({ order: 1, createdAt: 1, _id: 1 })
+      .allowDiskUse(true)
+      .limit(MAX_HERO_SLIDES)
+      .toArray();
+
+    const items = docs.map((doc) => serializeHeroSlide(doc, isLite));
+    const payload = { items, total: items.length, maxSlides: MAX_HERO_SLIDES };
+    if (isLite) {
+      setJsonCache(cacheKey, payload);
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    }
+    return res.json(payload);
+  } catch (err) {
+    console.error('Get hero slides error:', err);
+    return res.status(500).json({ error: 'Failed to load hero slideshow images.' });
+  }
+});
+
+app.post('/api/hero-slides', requireAdmin, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const incoming = Array.isArray(body.items) ? body.items : [body];
+    const valid = incoming.filter((item) => item && (item.url || item.externalUrl));
+
+    if (valid.length === 0) {
+      return res.status(400).json({ error: 'At least one hero image is required.' });
+    }
+
+    const db = getDB();
+    const col = db.collection('hero_slides');
+    const existing = await col
+      .find({}, { projection: { _id: 1, order: 1 } })
+      .sort({ order: 1, createdAt: 1, _id: 1 })
+      .toArray();
+
+    if (existing.length + valid.length > MAX_HERO_SLIDES) {
+      const remaining = Math.max(0, MAX_HERO_SLIDES - existing.length);
+      return res.status(400).json({
+        error:
+          remaining === 0
+            ? `Maximum of ${MAX_HERO_SLIDES} hero images reached. Delete an image first to upload a new one.`
+            : `You can only upload ${remaining} more hero image${remaining === 1 ? '' : 's'} (${existing.length}/${MAX_HERO_SLIDES} currently used).`,
+      });
+    }
+
+    const maxOrder = existing.reduce((max, d) => Math.max(max, Number(d.order) || 0), -1);
+    const now = new Date();
+    const docsToInsert = valid.map((item, idx) => {
+      const rawUrl = String(item.url || item.externalUrl || '').trim();
+      const isInlineData = rawUrl.startsWith('data:');
+      return {
+        ...(isInlineData ? { url: rawUrl } : { externalUrl: rawUrl }),
+        tag: String(item.tag || 'Royal Showcase').trim() || 'Royal Showcase',
+        title:
+          String(item.title || 'His Imperial Majesty, Oba Abdulrasheed Adewale Akanbi').trim() ||
+          'His Imperial Majesty, Oba Abdulrasheed Adewale Akanbi',
+        fileName: String(item.fileName || `hero-slide-${existing.length + idx + 1}`).trim(),
+        fileSize: Number(item.fileSize) || 0,
+        order: maxOrder + 1 + idx,
+        createdAt: new Date(now.getTime() + idx * 10),
+        updatedAt: now,
+      };
+    });
+
+    const insertResult = await col.insertMany(docsToInsert);
+    invalidatePrefix('hero:');
+
+    const insertedItems = docsToInsert.map((doc, idx) =>
+      serializeHeroSlide({ _id: insertResult.insertedIds[idx], ...doc }, true)
+    );
+
+    return res.status(201).json({
+      ok: true,
+      items: insertedItems,
+      total: existing.length + insertedItems.length,
+      maxSlides: MAX_HERO_SLIDES,
+    });
+  } catch (err) {
+    console.error('Create hero slides error:', err);
+    return res.status(500).json({ error: 'Failed to upload hero image(s).' });
+  }
+});
+
+app.put('/api/hero-slides/reorder', requireAdmin, async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    if (ids.length === 0) {
+      return res.status(400).json({ error: 'Ordered slide IDs are required.' });
+    }
+
+    const db = getDB();
+    const col = db.collection('hero_slides');
+    const now = new Date();
+    const ops = ids.map((id, index) => ({
+      updateOne: {
+        filter: buildIdFilter(id),
+        update: { $set: { order: index, updatedAt: now } },
+      },
+    }));
+
+    await col.bulkWrite(ops);
+    invalidatePrefix('hero:');
+    return res.json({ ok: true });
+  } catch (err) {
+    console.error('Reorder hero slides error:', err);
+    return res.status(500).json({ error: 'Failed to reorder hero slides.' });
+  }
+});
+
+app.put('/api/hero-slides/:id', requireAdmin, async (req, res) => {
+  try {
+    const db = getDB();
+    const col = db.collection('hero_slides');
+    const filter = buildIdFilter(req.params.id);
+    const existing = await col.findOne(filter, { projection: { _id: 1 } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Hero slide not found.' });
+    }
+
+    const { title, tag, url, fileName, fileSize, order } = req.body || {};
+    const updateSet = { updatedAt: new Date() };
+    const updateUnset = {};
+
+    if (title !== undefined) {
+      updateSet.title =
+        String(title).trim() || 'His Imperial Majesty, Oba Abdulrasheed Adewale Akanbi';
+    }
+    if (tag !== undefined) {
+      updateSet.tag = String(tag).trim() || 'Royal Portrait';
+    }
+    if (order !== undefined && Number.isFinite(Number(order))) {
+      updateSet.order = Number(order);
+    }
+    if (url !== undefined && String(url).trim()) {
+      const rawUrl = String(url).trim();
+      if (rawUrl.startsWith('data:')) {
+        updateSet.url = rawUrl;
+        updateUnset.externalUrl = '';
+      } else {
+        updateSet.externalUrl = rawUrl;
+        updateUnset.url = '';
+      }
+      if (fileName !== undefined) updateSet.fileName = String(fileName);
+      if (fileSize !== undefined) updateSet.fileSize = Number(fileSize) || 0;
+    }
+
+    const updateDoc = { $set: updateSet };
+    if (Object.keys(updateUnset).length > 0) updateDoc.$unset = updateUnset;
+
+    await col.updateOne({ _id: existing._id }, updateDoc);
+    invalidatePrefix('hero:');
+    if (url !== undefined) invalidateMedia(`hero_slides:${String(existing._id)}`);
+
+    const updated = await col.findOne({ _id: existing._id }, { projection: { url: 0 } });
+    return res.json({ ok: true, data: serializeHeroSlide(updated, true) });
+  } catch (err) {
+    console.error('Update hero slide error:', err);
+    return res.status(500).json({ error: 'Failed to update hero slide.' });
+  }
+});
+
+app.delete('/api/hero-slides/:id', requireAdmin, async (req, res) => {
+  try {
+    const db = getDB();
+    const col = db.collection('hero_slides');
+    const filter = buildIdFilter(req.params.id);
+    const existing = await col.findOne(filter, { projection: { _id: 1 } });
+    if (!existing) {
+      return res.status(404).json({ error: 'Hero slide not found.' });
+    }
+
+    await col.deleteOne({ _id: existing._id });
+
+    // Re-normalize remaining slide order to 0..n-1
+    const remaining = await col
+      .find({}, { projection: { _id: 1 } })
+      .sort({ order: 1, createdAt: 1, _id: 1 })
+      .toArray();
+    if (remaining.length > 0) {
+      await col.bulkWrite(
+        remaining.map((doc, idx) => ({
+          updateOne: { filter: { _id: doc._id }, update: { $set: { order: idx } } },
+        }))
+      );
+    }
+
+    invalidatePrefix('hero:');
+    invalidateMedia(`hero_slides:${String(existing._id)}`);
+    return res.json({ ok: true, total: remaining.length, maxSlides: MAX_HERO_SLIDES });
+  } catch (err) {
+    console.error('Delete hero slide error:', err);
+    return res.status(500).json({ error: 'Failed to delete hero slide.' });
+  }
+});
+
+// ============================================================================
+// Settings / Legacy Single Hero Image Routes (Backward Compatibility)
 // ============================================================================
 app.get('/api/settings/hero', async (req, res) => {
   try {

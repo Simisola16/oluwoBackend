@@ -28,17 +28,130 @@ async function connectDB() {
     db.collection('news').createIndex({ createdAt: -1, _id: -1 }),
     db.collection('activities').createIndex({ createdAt: -1, _id: -1 }),
     db.collection('gallery').createIndex({ createdAt: -1, _id: -1 }),
+    db.collection('hero_slides').createIndex({ order: 1, createdAt: 1, _id: 1 }),
     db.collection('messages').createIndex({ createdAt: -1, _id: -1 }),
     db.collection('visitor_locations').createIndex({ visitedAt: -1, _id: -1 }),
     db.collection('admins').createIndex({ email: 1 }, { unique: true }),
   ]);
 
   await seedDefaultAdmin(db);
+  await seedHeroSlides(db);
   await seedVisitorAnalytics(db);
   await seedNewsViewCounts(db);
   await adjustLatestThreeNewsViews(db);
 
   return db;
+}
+
+async function seedHeroSlides(database) {
+  const settingsCol = database.collection('settings');
+  const slidesCol = database.collection('hero_slides');
+  const meta = await settingsCol.findOne({ _id: 'hero_slides_meta' });
+  if (meta && meta.migrated) return;
+
+  const existingCount = await slidesCol.countDocuments();
+  if (existingCount > 0) {
+    await settingsCol.updateOne(
+      { _id: 'hero_slides_meta' },
+      { $set: { migrated: true, migratedAt: new Date() } },
+      { upsert: true }
+    );
+    return;
+  }
+
+  const now = new Date();
+  const initialSlides = [];
+
+  // Slide 1: Current primary royal portrait shown first on homepage
+  initialSlides.push({
+    externalUrl: 'image/telu_2-removebg-preview.png',
+    tag: 'Royal Portrait',
+    title: 'His Imperial Majesty, Oba Abdulrasheed Adewale Akanbi',
+    fileName: 'telu_2-removebg-preview.png',
+    fileSize: 0,
+    order: 0,
+    createdAt: new Date(now.getTime()),
+    updatedAt: now,
+  });
+
+  // Slide 2: Existing admin-uploaded hero image from settings/hero (if present)
+  const legacyHero = await settingsCol.findOne({ _id: 'hero' });
+  if (legacyHero && legacyHero.url) {
+    initialSlides.push({
+      ...(String(legacyHero.url).startsWith('data:')
+        ? { url: legacyHero.url }
+        : { externalUrl: legacyHero.url }),
+      tag: 'Official Portrait',
+      title: 'His Imperial Majesty, Oba Abdulrasheed Adewale Akanbi',
+      fileName: legacyHero.fileName || 'hero-portrait.jpg',
+      fileSize: Number(legacyHero.fileSize) || 0,
+      order: initialSlides.length,
+      createdAt: new Date(now.getTime() + 1000),
+      updatedAt: now,
+    });
+  }
+
+  // Slides 3-4: Current extra slides previously pulled from top 2 gallery images
+  const topGallery = await database
+    .collection('gallery')
+    .find({}, { projection: { src: 1, media: 1, title: 1, fileSize: 1 } })
+    .sort({ createdAt: -1, _id: -1 })
+    .allowDiskUse(true)
+    .limit(2)
+    .toArray();
+
+  if (topGallery.length > 0) {
+    topGallery.forEach((g, idx) => {
+      const imgData = g.src || g.media;
+      if (!imgData || initialSlides.length >= 5) return;
+      initialSlides.push({
+        ...(String(imgData).startsWith('data:')
+          ? { url: imgData }
+          : { externalUrl: imgData }),
+        tag: 'Palace Showcase',
+        title: (g.title && String(g.title).trim()) || 'His Imperial Majesty, Oba Abdulrasheed Adewale Akanbi',
+        fileName: `palace-slide-${idx + 1}.jpg`,
+        fileSize: Number(g.fileSize) || 0,
+        order: initialSlides.length,
+        createdAt: new Date(now.getTime() + (idx + 2) * 1000),
+        updatedAt: now,
+      });
+    });
+  } else if (initialSlides.length < 3) {
+    initialSlides.push(
+      {
+        externalUrl: 'image/telu 15.jpg',
+        tag: 'Royal Heritage',
+        title: 'Traditional Coronation of the 16th Oluwo of Iwoland',
+        fileName: 'telu 15.jpg',
+        fileSize: 0,
+        order: initialSlides.length,
+        createdAt: new Date(now.getTime() + 2000),
+        updatedAt: now,
+      },
+      {
+        externalUrl: 'image/telu 28.jpg',
+        tag: 'Community Impact',
+        title: 'Progressive Leadership & Development in Iwoland',
+        fileName: 'telu 28.jpg',
+        fileSize: 0,
+        order: initialSlides.length + 1,
+        createdAt: new Date(now.getTime() + 3000),
+        updatedAt: now,
+      }
+    );
+  }
+
+  if (initialSlides.length > 0) {
+    await slidesCol.insertMany(initialSlides.slice(0, 5));
+  }
+
+  await settingsCol.updateOne(
+    { _id: 'hero_slides_meta' },
+    { $set: { migrated: true, migratedAt: new Date(), seededCount: Math.min(initialSlides.length, 5) } },
+    { upsert: true }
+  );
+  console.log(`Migrated ${Math.min(initialSlides.length, 5)} existing homepage hero slides into admin hero_slides`);
 }
 
 async function seedVisitorAnalytics(database) {
