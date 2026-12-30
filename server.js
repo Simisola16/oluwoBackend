@@ -813,12 +813,15 @@ const TIMEZONE_LOCATIONS = {
 };
 
 function extractClientIp(req) {
+  const cfIp = req.headers['cf-connecting-ip'] || req.headers['true-client-ip'];
   const forwarded = req.headers['x-forwarded-for'];
-  const raw = Array.isArray(forwarded)
-    ? forwarded[0]
-    : typeof forwarded === 'string'
-      ? forwarded.split(',')[0].trim()
-      : req.socket?.remoteAddress || '';
+  const raw = cfIp
+    ? String(cfIp).trim()
+    : Array.isArray(forwarded)
+      ? forwarded[0]
+      : typeof forwarded === 'string'
+        ? forwarded.split(',')[0].trim()
+        : req.socket?.remoteAddress || '';
   return raw.replace(/^::ffff:/, '').trim();
 }
 
@@ -831,10 +834,12 @@ function isPrivateIp(ip) {
 }
 
 async function resolveVisitorLocation(req, timezoneHint) {
-  // 1. Check platform geo headers (Vercel / Cloudflare / Render proxies)
+  // 1. Check platform geo headers (Vercel / Cloudflare / Render)
   const headerCountry = req.headers['x-vercel-ip-country'] || req.headers['cf-ipcountry'];
-  const headerCity = req.headers['x-vercel-ip-city'];
-  const headerRegion = req.headers['x-vercel-ip-country-region'];
+  const headerCity = req.headers['x-vercel-ip-city'] || req.headers['cf-ipcity'];
+  const headerRegion = req.headers['x-vercel-ip-country-region'] || req.headers['cf-region'];
+
+  let headerFallbackCountry = null;
   if (headerCountry && headerCountry !== 'XX') {
     const code = String(headerCountry).toUpperCase().slice(0, 2);
     const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
@@ -842,20 +847,26 @@ async function resolveVisitorLocation(req, timezoneHint) {
     try {
       countryName = regionNames.of(code) || code;
     } catch {}
-    return {
-      city: headerCity ? decodeURIComponent(String(headerCity)) : countryName,
-      region: headerRegion ? decodeURIComponent(String(headerRegion)) : '',
-      country: countryName,
-      code,
-    };
+
+    // Only short-circuit immediately if we ALSO have the city header!
+    // (Render/Cloudflare sends cf-ipcountry without city, so we fall through to IP lookup for city/state.)
+    if (headerCity) {
+      return {
+        city: decodeURIComponent(String(headerCity)),
+        region: headerRegion ? decodeURIComponent(String(headerRegion)) : '',
+        country: countryName,
+        code,
+      };
+    }
+    headerFallbackCountry = { city: '', region: '', country: countryName, code };
   }
 
-  // 2. Resolve public IP via lightweight geolocation lookups (IP is never persisted)
+  // 2. Resolve public IP via lightweight geolocation lookups for exact City + State/Region (IP is NEVER saved)
   const ip = extractClientIp(req);
   if (!isPrivateIp(ip)) {
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2500);
+      const timeout = setTimeout(() => controller.abort(), 3000);
       const res = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, {
         signal: controller.signal,
       });
@@ -864,7 +875,7 @@ async function resolveVisitorLocation(req, timezoneHint) {
         const geo = await res.json();
         if (geo && geo.success && geo.country) {
           return {
-            city: geo.city || geo.region || geo.country,
+            city: geo.city || geo.region || '',
             region: geo.region || '',
             country: geo.country,
             code: String(geo.country_code || 'GL').toUpperCase().slice(0, 2),
@@ -877,7 +888,7 @@ async function resolveVisitorLocation(req, timezoneHint) {
 
     try {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 2500);
+      const timeout = setTimeout(() => controller.abort(), 3000);
       const res = await fetch(`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`, {
         signal: controller.signal,
       });
@@ -886,7 +897,7 @@ async function resolveVisitorLocation(req, timezoneHint) {
         const geo = await res.json();
         if (geo && geo.country) {
           return {
-            city: geo.city || geo.region || geo.country,
+            city: geo.city || geo.region || '',
             region: geo.region || '',
             country: geo.country,
             code: String(geo.country_code || 'GL').toUpperCase().slice(0, 2),
@@ -894,11 +905,19 @@ async function resolveVisitorLocation(req, timezoneHint) {
         }
       }
     } catch {
-      // Fallback gracefully to timezone hint
+      // Fallback gracefully
     }
   }
 
-  // 3. Privacy-friendly timezone fallback (great for local preview or masked networks)
+  // 3. If Cloudflare gave country but IP geo timed out, pair with timezone city if same country
+  if (headerFallbackCountry) {
+    if (timezoneHint && TIMEZONE_LOCATIONS[timezoneHint] && TIMEZONE_LOCATIONS[timezoneHint].code === headerFallbackCountry.code) {
+      return TIMEZONE_LOCATIONS[timezoneHint];
+    }
+    return headerFallbackCountry;
+  }
+
+  // 4. Privacy-friendly timezone fallback (for localhost preview)
   if (timezoneHint && TIMEZONE_LOCATIONS[timezoneHint]) {
     return TIMEZONE_LOCATIONS[timezoneHint];
   }
@@ -1011,13 +1030,16 @@ app.post('/api/analytics/visit', async (req, res) => {
     });
 
     const summaryCol = db.collection('analytics_summary');
+    const countryUpdate = {
+      $inc: { totalViews: 1, 'countries.$.views': 1 },
+      $set: { updatedAt: now },
+    };
+    if (loc.city) {
+      countryUpdate.$addToSet = { 'countries.$.cities': loc.city };
+    }
     const updatedCountry = await summaryCol.updateOne(
       { _id: 'global', 'countries.country': loc.country },
-      {
-        $inc: { totalViews: 1, 'countries.$.views': 1 },
-        $addToSet: { 'countries.$.cities': loc.city },
-        $set: { updatedAt: now },
-      }
+      countryUpdate
     );
 
     if (updatedCountry.matchedCount === 0) {
@@ -1029,7 +1051,7 @@ app.post('/api/analytics/visit', async (req, res) => {
             countries: {
               country: loc.country,
               code: loc.code,
-              cities: [loc.city],
+              cities: loc.city ? [loc.city] : [],
               views: 1,
             },
           },
