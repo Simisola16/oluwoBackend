@@ -1,16 +1,27 @@
 require('dotenv').config({ path: require('path').join(__dirname, '.env') });
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const express = require('express');
+const compression = require('compression');
 const cors = require('cors');
 const bcrypt = require('bcryptjs');
 const { connectDB, getDB, buildIdFilter, serializeDoc } = require('./db');
 const { signAdminToken, requireAdmin } = require('./middleware/auth');
+const {
+  getJsonCache,
+  setJsonCache,
+  invalidatePrefix,
+  getMediaCache,
+  setMediaCache,
+  invalidateMedia,
+} = require('./cache');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 5000;
 
 // Middleware
+app.use(compression({ threshold: 1024 }));
 const corsOptions = {
   origin: '*',
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
@@ -21,11 +32,17 @@ app.options('*', cors(corsOptions));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
-// Helper to parse optional ?limit=N query parameter
+// Helpers
 function parseLimit(queryLimit) {
   if (!queryLimit) return 0;
   const n = parseInt(queryLimit, 10);
   return Number.isFinite(n) && n > 0 ? Math.min(n, 500) : 0;
+}
+
+function parseSkip(querySkip) {
+  if (!querySkip) return 0;
+  const n = parseInt(querySkip, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 function parseSafeDate(value) {
@@ -33,6 +50,90 @@ function parseSafeDate(value) {
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? new Date() : d;
 }
+
+function docVersion(doc) {
+  const ts = doc.updatedAt || doc.uploadedAt || doc.createdAt;
+  if (!ts) return '1';
+  const ms = new Date(ts).getTime();
+  return Number.isFinite(ms) ? String(ms) : '1';
+}
+
+function decodeDataUri(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const match = raw.match(/^data:([^;]+);base64,(.+)$/s);
+  if (!match) return null;
+  return {
+    contentType: match[1].trim(),
+    buffer: Buffer.from(match[2], 'base64'),
+  };
+}
+
+// ============================================================================
+// Binary Image Streaming Endpoint (33% smaller than base64 + Immutable Cache)
+// ============================================================================
+const MEDIA_FIELDS = {
+  settings: ['url'],
+  news: ['media', 'image'],
+  activities: ['media', 'image'],
+  gallery: ['src', 'media'],
+};
+
+app.get('/api/media/:collection/:id', async (req, res) => {
+  try {
+    const colName = String(req.params.collection || '').toLowerCase();
+    const id = req.params.id;
+    const fields = MEDIA_FIELDS[colName];
+    if (!fields) {
+      return res.status(404).send('Not found');
+    }
+
+    const cacheKey = `${colName}:${id}`;
+    let cached = getMediaCache(cacheKey);
+
+    if (!cached) {
+      const db = getDB();
+      const projection = {};
+      fields.forEach((f) => { projection[f] = 1; });
+
+      const filter = colName === 'settings' ? { _id: id } : buildIdFilter(id);
+      const doc = await db.collection(colName).findOne(filter, { projection });
+      if (!doc) return res.status(404).send('Image not found');
+
+      const raw = fields.map((f) => doc[f]).find((v) => typeof v === 'string' && v.length > 0);
+      if (!raw) return res.status(404).send('Image not found');
+
+      if (/^https?:\/\//i.test(raw)) {
+        return res.redirect(302, raw);
+      }
+
+      const decoded = decodeDataUri(raw);
+      if (!decoded) return res.status(415).send('Unsupported media format');
+
+      const etag = `"${crypto.createHash('sha1').update(decoded.buffer).digest('hex')}"`;
+      cached = { ...decoded, etag };
+      setMediaCache(cacheKey, cached);
+    }
+
+    res.setHeader('ETag', cached.etag);
+    res.setHeader(
+      'Cache-Control',
+      colName === 'settings'
+        ? 'public, max-age=3600, stale-while-revalidate=86400'
+        : 'public, max-age=31536000, immutable'
+    );
+
+    if (req.headers['if-none-match'] === cached.etag) {
+      return res.status(304).end();
+    }
+
+    res.setHeader('Content-Type', cached.contentType);
+    res.setHeader('Content-Length', cached.buffer.length);
+    return res.send(cached.buffer);
+  } catch (err) {
+    console.error('Stream media error:', err);
+    return res.status(500).send('Failed to load media');
+  }
+});
 
 // ============================================================================
 // Health Check
@@ -155,12 +256,31 @@ app.post('/api/auth/change-password', requireAdmin, async (req, res) => {
 // ============================================================================
 app.get('/api/settings/hero', async (req, res) => {
   try {
-    const db = getDB();
-    const doc = await db.collection('settings').findOne({ _id: 'hero' });
-    if (!doc) {
-      return res.json({ exists: false, data: null });
+    const isLite = req.query.lite === '1' || req.query.lite === 'true';
+    const cacheKey = `hero:${isLite ? 'lite' : 'full'}`;
+    const hit = getJsonCache(cacheKey);
+    if (hit) {
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      return res.json(hit);
     }
-    return res.json({ exists: true, data: serializeDoc(doc) });
+
+    const db = getDB();
+    const options = isLite ? { projection: { url: 0 } } : {};
+    const doc = await db.collection('settings').findOne({ _id: 'hero' }, options);
+    if (!doc) {
+      const emptyPayload = { exists: false, data: null };
+      setJsonCache(cacheKey, emptyPayload, 60000);
+      return res.json(emptyPayload);
+    }
+
+    const serialized = serializeDoc(doc);
+    if (isLite) {
+      serialized.url = `/api/media/settings/hero?v=${docVersion(doc)}`;
+    }
+    const payload = { exists: true, data: serialized };
+    if (isLite) setJsonCache(cacheKey, payload);
+    res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    return res.json(payload);
   } catch (err) {
     console.error('Get hero error:', err);
     return res.status(500).json({ error: 'Failed to load hero image.' });
@@ -188,8 +308,13 @@ app.put('/api/settings/hero', requireAdmin, async (req, res) => {
       .collection('settings')
       .updateOne({ _id: 'hero' }, { $set: docData }, { upsert: true });
 
-    const saved = await db.collection('settings').findOne({ _id: 'hero' });
-    return res.json({ ok: true, data: serializeDoc(saved) });
+    invalidatePrefix('hero:');
+    invalidateMedia('settings:hero');
+
+    const saved = await db.collection('settings').findOne({ _id: 'hero' }, { projection: { url: 0 } });
+    const serialized = serializeDoc(saved);
+    serialized.url = `/api/media/settings/hero?v=${docVersion(saved)}`;
+    return res.json({ ok: true, data: serialized });
   } catch (err) {
     console.error('Update hero error:', err);
     return res.status(500).json({ error: 'Failed to update hero image.' });
@@ -200,6 +325,8 @@ app.delete('/api/settings/hero', requireAdmin, async (req, res) => {
   try {
     const db = getDB();
     await db.collection('settings').deleteOne({ _id: 'hero' });
+    invalidatePrefix('hero:');
+    invalidateMedia('settings:hero');
     return res.json({ ok: true });
   } catch (err) {
     console.error('Delete hero error:', err);
@@ -212,15 +339,42 @@ app.delete('/api/settings/hero', requireAdmin, async (req, res) => {
 // ============================================================================
 app.get('/api/news', async (req, res) => {
   try {
+    const isLite = req.query.lite === '1' || req.query.lite === 'true';
+    const limit = parseLimit(req.query.limit);
+    const skip = parseSkip(req.query.skip);
+    const cacheKey = `news:${isLite ? 'lite' : 'full'}:${limit}:${skip}`;
+
+    if (isLite) {
+      const hit = getJsonCache(cacheKey);
+      if (hit) {
+        res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+        return res.json(hit);
+      }
+    }
+
     const db = getDB();
     const col = db.collection('news');
-    const limit = parseLimit(req.query.limit);
+    const findOpts = isLite ? { projection: { media: 0, image: 0 } } : {};
 
-    let cursor = col.find({}).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true);
+    let cursor = col.find({}, findOpts).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true);
+    if (skip > 0) cursor = cursor.skip(skip);
     if (limit > 0) cursor = cursor.limit(limit);
 
     const [docs, total] = await Promise.all([cursor.toArray(), col.countDocuments()]);
-    return res.json({ items: docs.map(serializeDoc), total });
+    const items = docs.map((doc) => {
+      const s = serializeDoc(doc);
+      if (isLite) {
+        s.media = `/api/media/news/${s.id}?v=${docVersion(doc)}`;
+      }
+      return s;
+    });
+
+    const payload = { items, total };
+    if (isLite) {
+      setJsonCache(cacheKey, payload);
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    }
+    return res.json(payload);
   } catch (err) {
     console.error('Get news error:', err);
     return res.status(500).json({ error: 'Failed to load news.' });
@@ -261,6 +415,7 @@ app.post('/api/news', requireAdmin, async (req, res) => {
     };
 
     const result = await db.collection('news').insertOne(newDoc);
+    invalidatePrefix('news:');
     return res.status(201).json({
       ok: true,
       data: serializeDoc({ _id: result.insertedId, ...newDoc }),
@@ -275,7 +430,7 @@ app.put('/api/news/:id', requireAdmin, async (req, res) => {
   try {
     const db = getDB();
     const filter = buildIdFilter(req.params.id);
-    const existing = await db.collection('news').findOne(filter);
+    const existing = await db.collection('news').findOne(filter, { projection: { _id: 1 } });
     if (!existing) {
       return res.status(404).json({ error: 'News item not found.' });
     }
@@ -294,8 +449,13 @@ app.put('/api/news/:id', requireAdmin, async (req, res) => {
     if (media !== undefined) updateFields.media = media;
 
     await db.collection('news').updateOne({ _id: existing._id }, { $set: updateFields });
-    const updated = await db.collection('news').findOne({ _id: existing._id });
-    return res.json({ ok: true, data: serializeDoc(updated) });
+    invalidatePrefix('news:');
+    if (media !== undefined) invalidateMedia(`news:${String(existing._id)}`);
+
+    const updated = await db.collection('news').findOne({ _id: existing._id }, { projection: { media: 0, image: 0 } });
+    const serialized = serializeDoc(updated);
+    serialized.media = `/api/media/news/${serialized.id}?v=${docVersion(updated)}`;
+    return res.json({ ok: true, data: serialized });
   } catch (err) {
     console.error('Update news error:', err);
     return res.status(500).json({ error: 'Failed to update news item.' });
@@ -309,6 +469,8 @@ app.delete('/api/news/:id', requireAdmin, async (req, res) => {
     if (result.deletedCount === 0) {
       return res.status(404).json({ error: 'News item not found.' });
     }
+    invalidatePrefix('news:');
+    invalidateMedia(`news:${req.params.id}`);
     return res.json({ ok: true });
   } catch (err) {
     console.error('Delete news error:', err);
@@ -321,19 +483,44 @@ app.delete('/api/news/:id', requireAdmin, async (req, res) => {
 // ============================================================================
 app.get('/api/activities', async (req, res) => {
   try {
-    const db = getDB();
-    const col = db.collection('activities');
+    const isLite = req.query.lite === '1' || req.query.lite === 'true';
     const limit = parseLimit(req.query.limit);
-    const query = {};
-    if (req.query.status && ['upcoming', 'past'].includes(req.query.status)) {
-      query.status = req.query.status;
+    const skip = parseSkip(req.query.skip);
+    const statusFilter = req.query.status && ['upcoming', 'past'].includes(req.query.status) ? req.query.status : '';
+    const cacheKey = `activities:${isLite ? 'lite' : 'full'}:${statusFilter}:${limit}:${skip}`;
+
+    if (isLite) {
+      const hit = getJsonCache(cacheKey);
+      if (hit) {
+        res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+        return res.json(hit);
+      }
     }
 
-    let cursor = col.find(query).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true);
+    const db = getDB();
+    const col = db.collection('activities');
+    const query = statusFilter ? { status: statusFilter } : {};
+    const findOpts = isLite ? { projection: { media: 0, image: 0 } } : {};
+
+    let cursor = col.find(query, findOpts).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true);
+    if (skip > 0) cursor = cursor.skip(skip);
     if (limit > 0) cursor = cursor.limit(limit);
 
     const [docs, total] = await Promise.all([cursor.toArray(), col.countDocuments(query)]);
-    return res.json({ items: docs.map(serializeDoc), total });
+    const items = docs.map((doc) => {
+      const s = serializeDoc(doc);
+      if (isLite) {
+        s.media = `/api/media/activities/${s.id}?v=${docVersion(doc)}`;
+      }
+      return s;
+    });
+
+    const payload = { items, total };
+    if (isLite) {
+      setJsonCache(cacheKey, payload);
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    }
+    return res.json(payload);
   } catch (err) {
     console.error('Get activities error:', err);
     return res.status(500).json({ error: 'Failed to load activities.' });
@@ -361,6 +548,7 @@ app.post('/api/activities', requireAdmin, async (req, res) => {
     };
 
     const result = await db.collection('activities').insertOne(newDoc);
+    invalidatePrefix('activities:');
     return res.status(201).json({
       ok: true,
       data: serializeDoc({ _id: result.insertedId, ...newDoc }),
@@ -375,7 +563,7 @@ app.put('/api/activities/:id', requireAdmin, async (req, res) => {
   try {
     const db = getDB();
     const filter = buildIdFilter(req.params.id);
-    const existing = await db.collection('activities').findOne(filter);
+    const existing = await db.collection('activities').findOne(filter, { projection: { _id: 1 } });
     if (!existing) {
       return res.status(404).json({ error: 'Activity not found.' });
     }
@@ -393,8 +581,13 @@ app.put('/api/activities/:id', requireAdmin, async (req, res) => {
     if (media !== undefined) updateFields.media = media;
 
     await db.collection('activities').updateOne({ _id: existing._id }, { $set: updateFields });
-    const updated = await db.collection('activities').findOne({ _id: existing._id });
-    return res.json({ ok: true, data: serializeDoc(updated) });
+    invalidatePrefix('activities:');
+    if (media !== undefined) invalidateMedia(`activities:${String(existing._id)}`);
+
+    const updated = await db.collection('activities').findOne({ _id: existing._id }, { projection: { media: 0, image: 0 } });
+    const serialized = serializeDoc(updated);
+    serialized.media = `/api/media/activities/${serialized.id}?v=${docVersion(updated)}`;
+    return res.json({ ok: true, data: serialized });
   } catch (err) {
     console.error('Update activity error:', err);
     return res.status(500).json({ error: 'Failed to update activity.' });
@@ -408,6 +601,8 @@ app.delete('/api/activities/:id', requireAdmin, async (req, res) => {
     if (result.deletedCount === 0) {
       return res.status(404).json({ error: 'Activity not found.' });
     }
+    invalidatePrefix('activities:');
+    invalidateMedia(`activities:${req.params.id}`);
     return res.json({ ok: true });
   } catch (err) {
     console.error('Delete activity error:', err);
@@ -420,15 +615,42 @@ app.delete('/api/activities/:id', requireAdmin, async (req, res) => {
 // ============================================================================
 app.get('/api/gallery', async (req, res) => {
   try {
+    const isLite = req.query.lite === '1' || req.query.lite === 'true';
+    const limit = parseLimit(req.query.limit);
+    const skip = parseSkip(req.query.skip);
+    const cacheKey = `gallery:${isLite ? 'lite' : 'full'}:${limit}:${skip}`;
+
+    if (isLite) {
+      const hit = getJsonCache(cacheKey);
+      if (hit) {
+        res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+        return res.json(hit);
+      }
+    }
+
     const db = getDB();
     const col = db.collection('gallery');
-    const limit = parseLimit(req.query.limit);
+    const findOpts = isLite ? { projection: { src: 0, media: 0 } } : {};
 
-    let cursor = col.find({}).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true);
+    let cursor = col.find({}, findOpts).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true);
+    if (skip > 0) cursor = cursor.skip(skip);
     if (limit > 0) cursor = cursor.limit(limit);
 
     const [docs, total] = await Promise.all([cursor.toArray(), col.countDocuments()]);
-    return res.json({ items: docs.map(serializeDoc), total });
+    const items = docs.map((doc) => {
+      const s = serializeDoc(doc);
+      if (isLite) {
+        s.src = `/api/media/gallery/${s.id}?v=${docVersion(doc)}`;
+      }
+      return s;
+    });
+
+    const payload = { items, total };
+    if (isLite) {
+      setJsonCache(cacheKey, payload);
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+    }
+    return res.json(payload);
   } catch (err) {
     console.error('Get gallery error:', err);
     return res.status(500).json({ error: 'Failed to load gallery.' });
@@ -459,6 +681,7 @@ app.post('/api/gallery', requireAdmin, async (req, res) => {
     }
 
     const result = await db.collection('gallery').insertMany(docsToInsert);
+    invalidatePrefix('gallery:');
     const created = docsToInsert.map((doc, idx) =>
       serializeDoc({ _id: result.insertedIds[idx], ...doc })
     );
@@ -481,6 +704,8 @@ app.delete('/api/gallery/:id', requireAdmin, async (req, res) => {
     if (result.deletedCount === 0) {
       return res.status(404).json({ error: 'Gallery item not found.' });
     }
+    invalidatePrefix('gallery:');
+    invalidateMedia(`gallery:${req.params.id}`);
     return res.json({ ok: true });
   } catch (err) {
     console.error('Delete gallery error:', err);
