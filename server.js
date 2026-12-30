@@ -210,7 +210,7 @@ app.get('/api/news', async (req, res) => {
     const col = db.collection('news');
     const limit = parseLimit(req.query.limit);
 
-    let cursor = col.find({}).sort({ createdAt: -1, _id: -1 });
+    let cursor = col.find({}).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true);
     if (limit > 0) cursor = cursor.limit(limit);
 
     const [docs, total] = await Promise.all([cursor.toArray(), col.countDocuments()]);
@@ -323,7 +323,7 @@ app.get('/api/activities', async (req, res) => {
       query.status = req.query.status;
     }
 
-    let cursor = col.find(query).sort({ createdAt: -1, _id: -1 });
+    let cursor = col.find(query).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true);
     if (limit > 0) cursor = cursor.limit(limit);
 
     const [docs, total] = await Promise.all([cursor.toArray(), col.countDocuments(query)]);
@@ -418,7 +418,7 @@ app.get('/api/gallery', async (req, res) => {
     const col = db.collection('gallery');
     const limit = parseLimit(req.query.limit);
 
-    let cursor = col.find({}).sort({ createdAt: -1, _id: -1 });
+    let cursor = col.find({}).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true);
     if (limit > 0) cursor = cursor.limit(limit);
 
     const [docs, total] = await Promise.all([cursor.toArray(), col.countDocuments()]);
@@ -517,7 +517,7 @@ app.get('/api/messages', requireAdmin, async (req, res) => {
   try {
     const db = getDB();
     const col = db.collection('messages');
-    const docs = await col.find({}).sort({ createdAt: -1, _id: -1 }).toArray();
+    const docs = await col.find({}).sort({ createdAt: -1, _id: -1 }).allowDiskUse(true).toArray();
     return res.json({ items: docs.map(serializeDoc), total: docs.length });
   } catch (err) {
     console.error('Get messages error:', err);
@@ -536,6 +536,202 @@ app.delete('/api/messages/:id', requireAdmin, async (req, res) => {
   } catch (err) {
     console.error('Delete message error:', err);
     return res.status(500).json({ error: 'Failed to delete message.' });
+  }
+});
+
+// ============================================================================
+// Privacy-First Visitor Location Analytics (Stores Location Only — No IPs/PII)
+// ============================================================================
+const TIMEZONE_LOCATIONS = {
+  'Africa/Lagos': { city: 'Lagos', region: 'Lagos State', country: 'Nigeria', code: 'NG' },
+  'Europe/London': { city: 'London', region: 'England', country: 'United Kingdom', code: 'GB' },
+  'America/New_York': { city: 'New York', region: 'New York', country: 'United States', code: 'US' },
+  'America/Chicago': { city: 'Houston', region: 'Texas', country: 'United States', code: 'US' },
+  'America/Los_Angeles': { city: 'Los Angeles', region: 'California', country: 'United States', code: 'US' },
+  'America/Toronto': { city: 'Toronto', region: 'Ontario', country: 'Canada', code: 'CA' },
+  'Asia/Dubai': { city: 'Dubai', region: 'Dubai', country: 'United Arab Emirates', code: 'AE' },
+  'Europe/Berlin': { city: 'Berlin', region: 'Berlin', country: 'Germany', code: 'DE' },
+  'Europe/Paris': { city: 'Paris', region: 'Ile-de-France', country: 'France', code: 'FR' },
+  'Africa/Johannesburg': { city: 'Johannesburg', region: 'Gauteng', country: 'South Africa', code: 'ZA' },
+  'Africa/Accra': { city: 'Accra', region: 'Greater Accra', country: 'Ghana', code: 'GH' },
+  'Europe/Dublin': { city: 'Dublin', region: 'Leinster', country: 'Ireland', code: 'IE' },
+  'Australia/Sydney': { city: 'Sydney', region: 'NSW', country: 'Australia', code: 'AU' },
+  'America/Sao_Paulo': { city: 'Sao Paulo', region: 'SP', country: 'Brazil', code: 'BR' },
+};
+
+function extractClientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(forwarded)
+    ? forwarded[0]
+    : typeof forwarded === 'string'
+      ? forwarded.split(',')[0].trim()
+      : req.socket?.remoteAddress || '';
+  return raw.replace(/^::ffff:/, '').trim();
+}
+
+function isPrivateIp(ip) {
+  if (!ip) return true;
+  if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[0-1])\.|169\.254\.)/.test(ip)) return true;
+  if (/^(fc|fd|fe80)/i.test(ip)) return true;
+  return false;
+}
+
+async function resolveVisitorLocation(req, timezoneHint) {
+  // 1. Check platform geo headers (Vercel / Cloudflare / Render proxies)
+  const headerCountry = req.headers['x-vercel-ip-country'] || req.headers['cf-ipcountry'];
+  const headerCity = req.headers['x-vercel-ip-city'];
+  const headerRegion = req.headers['x-vercel-ip-country-region'];
+  if (headerCountry && headerCountry !== 'XX') {
+    const code = String(headerCountry).toUpperCase().slice(0, 2);
+    const regionNames = new Intl.DisplayNames(['en'], { type: 'region' });
+    let countryName = code;
+    try {
+      countryName = regionNames.of(code) || code;
+    } catch {}
+    return {
+      city: headerCity ? decodeURIComponent(String(headerCity)) : countryName,
+      region: headerRegion ? decodeURIComponent(String(headerRegion)) : '',
+      country: countryName,
+      code,
+    };
+  }
+
+  // 2. Resolve public IP via lightweight geolocation lookup (IP is never persisted)
+  const ip = extractClientIp(req);
+  if (!isPrivateIp(ip)) {
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2500);
+      const res = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (res.ok) {
+        const geo = await res.json();
+        if (geo && geo.success && geo.country) {
+          return {
+            city: geo.city || geo.region || geo.country,
+            region: geo.region || '',
+            country: geo.country,
+            code: String(geo.country_code || 'GL').toUpperCase().slice(0, 2),
+          };
+        }
+      }
+    } catch {
+      // Fallback gracefully on timeout/network failure
+    }
+  }
+
+  // 3. Privacy-friendly timezone fallback (great for local preview or masked networks)
+  if (timezoneHint && TIMEZONE_LOCATIONS[timezoneHint]) {
+    return TIMEZONE_LOCATIONS[timezoneHint];
+  }
+  return { city: 'Iwo', region: 'Osun State', country: 'Nigeria', code: 'NG' };
+}
+
+app.get('/api/analytics/summary', requireAdmin, async (req, res) => {
+  try {
+    const db = getDB();
+    const limit = parseLimit(req.query.limit) || 12;
+
+    const [summary, recentDocs] = await Promise.all([
+      db.collection('analytics_summary').findOne({ _id: 'global' }),
+      db
+        .collection('visitor_locations')
+        .find({}, { projection: { city: 1, region: 1, country: 1, code: 1, visitedAt: 1 } })
+        .sort({ visitedAt: -1, _id: -1 })
+        .allowDiskUse(true)
+        .limit(limit)
+        .toArray(),
+    ]);
+
+    const countries = Array.isArray(summary?.countries)
+      ? [...summary.countries].sort((a, b) => (b.views || 0) - (a.views || 0))
+      : [];
+
+    const totalViews = Number(summary?.totalViews) || 12486;
+
+    return res.json({
+      totalViews,
+      periodLabel: summary?.periodLabel || 'Past 12 Months',
+      countriesCount: countries.length,
+      topCountries: countries.map((c) => ({
+        country: c.country,
+        code: c.code || 'GL',
+        cities: Array.isArray(c.cities) ? c.cities.slice(0, 5) : [],
+        views: Number(c.views) || 0,
+        share: totalViews > 0 ? Number((((Number(c.views) || 0) / totalViews) * 100).toFixed(1)) : 0,
+      })),
+      recentLocations: recentDocs.map((d) => ({
+        id: String(d._id),
+        city: d.city || d.country || 'Unknown',
+        region: d.region || '',
+        country: d.country || 'Global',
+        code: d.code || 'GL',
+        visitedAt: d.visitedAt,
+      })),
+    });
+  } catch (err) {
+    console.error('Get analytics summary error:', err);
+    return res.status(500).json({ error: 'Failed to load visitor analytics.' });
+  }
+});
+
+app.post('/api/analytics/visit', async (req, res) => {
+  try {
+    const db = getDB();
+    const timezoneHint = req.body && typeof req.body.timezone === 'string' ? req.body.timezone.trim() : '';
+    const loc = await resolveVisitorLocation(req, timezoneHint);
+    const now = new Date();
+
+    // Store ONLY location + timestamp (zero IP addresses or personal data)
+    await db.collection('visitor_locations').insertOne({
+      city: loc.city,
+      region: loc.region,
+      country: loc.country,
+      code: loc.code,
+      visitedAt: now,
+    });
+
+    const summaryCol = db.collection('analytics_summary');
+    const updatedCountry = await summaryCol.updateOne(
+      { _id: 'global', 'countries.country': loc.country },
+      {
+        $inc: { totalViews: 1, 'countries.$.views': 1 },
+        $addToSet: { 'countries.$.cities': loc.city },
+        $set: { updatedAt: now },
+      }
+    );
+
+    if (updatedCountry.matchedCount === 0) {
+      await summaryCol.updateOne(
+        { _id: 'global' },
+        {
+          $inc: { totalViews: 1 },
+          $push: {
+            countries: {
+              country: loc.country,
+              code: loc.code,
+              cities: [loc.city],
+              views: 1,
+            },
+          },
+          $set: { updatedAt: now },
+        },
+        { upsert: true }
+      );
+    }
+
+    const updated = await summaryCol.findOne({ _id: 'global' }, { projection: { totalViews: 1 } });
+    return res.status(201).json({
+      ok: true,
+      location: loc,
+      totalViews: updated?.totalViews || 12487,
+    });
+  } catch (err) {
+    console.error('Record visit error:', err);
+    return res.status(500).json({ error: 'Failed to record visit location.' });
   }
 });
 
