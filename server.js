@@ -410,7 +410,7 @@ app.post('/api/news', requireAdmin, async (req, res) => {
       ...(badge ? { badge: String(badge).trim() } : {}),
       media,
       mediaType: mediaType || 'image',
-      views: 1,
+      views: 0,
       createdAt: now,
       updatedAt: now,
     };
@@ -564,7 +564,7 @@ app.post('/api/activities', requireAdmin, async (req, res) => {
       desc: String(desc).trim(),
       media,
       mediaType: mediaType || 'image',
-      views: 1,
+      views: 0,
       createdAt: now,
       updatedAt: now,
     };
@@ -850,7 +850,7 @@ async function resolveVisitorLocation(req, timezoneHint) {
     };
   }
 
-  // 2. Resolve public IP via lightweight geolocation lookup (IP is never persisted)
+  // 2. Resolve public IP via lightweight geolocation lookups (IP is never persisted)
   const ip = extractClientIp(req);
   if (!isPrivateIp(ip)) {
     try {
@@ -872,7 +872,29 @@ async function resolveVisitorLocation(req, timezoneHint) {
         }
       }
     } catch {
-      // Fallback gracefully on timeout/network failure
+      // Fall through to backup geo lookup
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2500);
+      const res = await fetch(`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(ip)}.json`, {
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (res.ok) {
+        const geo = await res.json();
+        if (geo && geo.country) {
+          return {
+            city: geo.city || geo.region || geo.country,
+            region: geo.region || '',
+            country: geo.country,
+            code: String(geo.country_code || 'GL').toUpperCase().slice(0, 2),
+          };
+        }
+      }
+    } catch {
+      // Fallback gracefully to timezone hint
     }
   }
 
@@ -912,7 +934,7 @@ app.get('/api/analytics/views', async (req, res) => {
 app.get('/api/analytics/summary', requireAdmin, async (req, res) => {
   try {
     const db = getDB();
-    const limit = parseLimit(req.query.limit) || 12;
+    const limit = parseLimit(req.query.limit) || 100;
 
     const [summary, recentDocs] = await Promise.all([
       db.collection('analytics_summary').findOne({ _id: 'global' }),

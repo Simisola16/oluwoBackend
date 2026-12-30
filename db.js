@@ -36,6 +36,7 @@ async function connectDB() {
   await seedDefaultAdmin(db);
   await seedVisitorAnalytics(db);
   await seedNewsViewCounts(db);
+  await adjustLatestThreeNewsViews(db);
 
   return db;
 }
@@ -137,6 +138,37 @@ async function seedNewsViewCounts(database) {
     await newsCol.bulkWrite(ops);
     console.log(`Initialized view counts for ${ops.length} news dispatches`);
   }
+}
+
+async function adjustLatestThreeNewsViews(database) {
+  const summaryCol = database.collection('analytics_summary');
+  const marker = await summaryCol.findOne(
+    { _id: 'global' },
+    { projection: { latest3NewsViewsAdjusted: 1 } }
+  );
+  if (marker && marker.latest3NewsViewsAdjusted) return;
+
+  const newsCol = database.collection('news');
+  const latestThree = await newsCol
+    .find({}, { projection: { _id: 1, title: 1 } })
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(3)
+    .toArray();
+
+  const targetCounts = [200, 198, 289];
+  for (let i = 0; i < latestThree.length; i++) {
+    await newsCol.updateOne(
+      { _id: latestThree[i]._id },
+      { $set: { views: targetCounts[i] } }
+    );
+  }
+
+  await summaryCol.updateOne(
+    { _id: 'global' },
+    { $set: { latest3NewsViewsAdjusted: true, latest3NewsViewsAdjustedAt: new Date() } },
+    { upsert: true }
+  );
+  console.log(`Adjusted top ${latestThree.length} latest news view counts to [${targetCounts.slice(0, latestThree.length).join(', ')}] (one-time)`);
 }
 
 async function seedDefaultAdmin(database) {
