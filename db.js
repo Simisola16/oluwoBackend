@@ -268,7 +268,7 @@ async function adjustLatestThreeNewsViews(database) {
     .limit(3)
     .toArray();
 
-  const targetCounts = [200, 198, 289];
+  const targetCounts = [89, 198, 289];
   for (let i = 0; i < latestThree.length; i++) {
     await newsCol.updateOne(
       { _id: latestThree[i]._id },
